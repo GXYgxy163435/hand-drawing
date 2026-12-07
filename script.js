@@ -446,7 +446,17 @@ async function loop() {
 }
 
 /* ===== 启动 / 停止 ===== */
+let starting = false;
+function releaseCamera() {
+  if (cameraStream) { try { cameraStream.getTracks().forEach(t => t.stop()); } catch (e) {} cameraStream = null; }
+  if (video.srcObject) { try { video.srcObject.getTracks().forEach(t => t.stop()); } catch (e) {} video.srcObject = null; }
+}
 async function start() {
+  if (starting || running) return;
+  starting = true;
+  try { await startCamera(); } finally { starting = false; }
+}
+async function startCamera() {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     showToast("此浏览器不支持摄像头调用：请用系统浏览器（Safari / Chrome）打开，不要在微信内打开");
     setStatus("danger", "浏览器不支持摄像头 Camera unsupported");
@@ -454,9 +464,26 @@ async function start() {
   }
   try {
     if (!window.isSecureContext) throw new Error("insecure");
-    cameraStream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: "user", width: { ideal: 960 }, height: { ideal: 540 } }
-    });
+    releaseCamera();
+    const constraints = { video: { facingMode: "user", width: { ideal: 960 }, height: { ideal: 540 } } };
+    const delays = [0, 900, 2200, 3600];
+    let lastErr = null;
+    for (let i = 0; i < delays.length; i++) {
+      if (i) {
+        setStatus("idle", "摄像头忙，自动重试 " + i + "/" + (delays.length - 1) + " Camera busy, retrying…");
+        await new Promise(r => setTimeout(r, delays[i]));
+      }
+      try {
+        cameraStream = await navigator.mediaDevices.getUserMedia(constraints);
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        const n = (err && err.name) || "";
+        if (n !== "NotReadableError" && n !== "TrackStartError") break;
+      }
+    }
+    if (!cameraStream) throw lastErr || new Error("camera");
   } catch (err) {
     const name = (err && err.name) || "";
     let msg;
@@ -464,7 +491,7 @@ async function start() {
     else if (err && err.message === "insecure") msg = "当前不是安全连接：请用 https:// 打开（手机访问 https://hand-drawing.pages.dev/）";
     else if (name === "NotAllowedError" || name === "PermissionDeniedError" || name === "SecurityError") msg = "摄像头权限被拒绝：请在浏览器或系统设置里允许本站使用摄像头，再点「开始绘画」重试";
     else if (name === "NotFoundError" || name === "DevicesNotFoundError") msg = "没有检测到摄像头设备";
-    else if (name === "NotReadableError" || name === "TrackStartError") msg = "摄像头被其他程序占用（会议软件、相机等），关掉后再点「开始绘画」重试";
+    else if (name === "NotReadableError" || name === "TrackStartError") msg = "摄像头被占用且重试失败：请关掉其他正在用摄像头的软件（会议、相机），以及本页其他打开的标签，再点「开始绘画」重试";
     else if (name === "OverconstrainedError") msg = "摄像头不支持该分辨率，请再点一次「开始绘画」重试";
     else msg = "摄像头启动失败：" + (name || (err && err.message) || "未知错误");
     showToast(msg);
@@ -513,13 +540,27 @@ async function start() {
 function stop() {
   running = false; cancelAnimationFrame(rafId);
   paused = false;
-  if (cameraStream) { cameraStream.getTracks().forEach(t => t.stop()); cameraStream = null; }
-  video.srcObject = null;
+  releaseCamera();
   overlay.getContext("2d").clearRect(0, 0, overlay.width, overlay.height);
   startBtn.textContent = "开始绘画 Start Drawing"; startBtn.classList.add("off");
   setStatus("idle", "已停止 Stopped");
   pauseHint.textContent = "双指可暂停 / 恢复";
 }
+/* 页面隐藏、卸载或被浏览器回收时立刻交还摄像头，避免刷新后自己占自己 */
+["pagehide", "beforeunload", "freeze"].forEach(ev => window.addEventListener(ev, () => {
+  running = false;
+  try { cancelAnimationFrame(rafId); } catch (e) {}
+  if (landmarker) { try { landmarker.close(); } catch (e) {} landmarker = null; }
+  releaseCamera();
+}));
+window.addEventListener("pageshow", (e) => {
+  if (!e.persisted || running) return;
+  const live = cameraStream && cameraStream.getVideoTracks().some(t => t.readyState === "live");
+  if (!live) {
+    startBtn.textContent = "开始绘画 Start Drawing"; startBtn.classList.add("off");
+    setStatus("idle", "就绪 · 点「开始绘画」继续 Tap Start");
+  }
+});
 
 /* ===== 清空画布 ===== */
 function clearCanvas() {

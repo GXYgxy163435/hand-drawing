@@ -456,17 +456,62 @@ async function loop(){
 }
 
 /* ===== 启动 / 停止 ===== */
+let starting = false;
+function releaseCamera(){
+  if (cameraStream){ try { cameraStream.getTracks().forEach(t => t.stop()); } catch(e){} cameraStream = null; }
+  if (video.srcObject){ try { video.srcObject.getTracks().forEach(t => t.stop()); } catch(e){} video.srcObject = null; }
+}
 async function start(){
+  if (starting || running) return;
+  starting = true;
+  try { await startCamera(); } finally { starting = false; }
+}
+async function startCamera(){
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
+    showToast("此浏览器不支持摄像头调用：请用 Safari / Chrome 等系统浏览器打开，不要在微信内打开");
+    setStatus("danger", "浏览器不支持摄像头 Camera unsupported");
+    return;
+  }
+  let lastErr = null;
   try {
     if (!window.isSecureContext) throw new Error("insecure");
-    cameraStream = await navigator.mediaDevices.getUserMedia({ video: { width: 960, height: 540, facingMode: "user" } });
+    releaseCamera();
+    const constraints = { video: { facingMode: "user", width: { ideal: 960 }, height: { ideal: 540 } } };
+    const delays = [0, 900, 2200, 3600];
+    for (let i = 0; i < delays.length; i++){
+      if (i){
+        setStatus("idle", "摄像头忙，自动重试 " + i + "/" + (delays.length - 1) + " Camera busy, retrying…");
+        await new Promise(r => setTimeout(r, delays[i]));
+      }
+      try {
+        cameraStream = await navigator.mediaDevices.getUserMedia(constraints);
+        lastErr = null;
+        break;
+      } catch(err){
+        lastErr = err;
+        const n = (err && err.name) || "";
+        if (n !== "NotReadableError" && n !== "TrackStartError") break;
+      }
+    }
+    if (!cameraStream) throw lastErr || new Error("camera");
   } catch(err){
-    showToast("无法访问摄像头：请使用 localhost 打开（如 VS Code Live Server）并允许摄像头权限");
+    const name = (err && err.name) || "";
+    let msg;
+    if (/MicroMessenger/i.test(navigator.userAgent)) msg = "微信内无法调用摄像头：请点右上角「···」选择“在浏览器打开”后再试";
+    else if (err && err.message === "insecure") msg = "当前不是安全连接：请用 https:// 打开（手机访问 https://hand-drawing.pages.dev/）";
+    else if (name === "NotAllowedError" || name === "PermissionDeniedError" || name === "SecurityError") msg = "摄像头权限被拒绝：请在浏览器或系统设置里允许本站使用摄像头，再点「开始绘画」重试";
+    else if (name === "NotFoundError" || name === "DevicesNotFoundError") msg = "没有检测到摄像头设备";
+    else if (name === "NotReadableError" || name === "TrackStartError") msg = "摄像头被占用且重试失败：请关掉其他正在用摄像头的软件（会议、相机），以及本页其他打开的标签，再点「开始绘画」重试";
+    else if (name === "OverconstrainedError") msg = "摄像头不支持该分辨率，请再点一次「开始绘画」重试";
+    else msg = "摄像头启动失败：" + (name || (err && err.message) || "未知错误");
+    showToast(msg);
     setStatus("danger", "摄像头不可用 Camera unavailable");
+    startBtn.textContent = "开始绘画 Start Drawing"; startBtn.classList.add("off");
     return;
   }
   video.srcObject = cameraStream;
   await video.play().catch(()=>{});
+  setStatus("idle", "加载模型 Model loading…");
   try {
     const vision = await FilesetResolver.forVisionTasks("https://fastly.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
     try {
@@ -481,8 +526,10 @@ async function start(){
       });
     }
   } catch(e){
+    releaseCamera();
     showToast("MediaPipe 模型加载失败：请确认网络可访问 Google 模型存储，或开启代理");
     setStatus("danger", "模型加载失败 Model failed");
+    startBtn.textContent = "开始绘画 Start Drawing"; startBtn.classList.add("off");
     return;
   }
   running = true; lastVideoTime = -1;
@@ -492,12 +539,18 @@ async function start(){
 }
 function stop(){
   running = false; cancelAnimationFrame(rafId);
-  if (cameraStream){ cameraStream.getTracks().forEach(t => t.stop()); cameraStream = null; }
-  video.srcObject = null;
+  releaseCamera();
   overlay.getContext("2d").clearRect(0, 0, overlay.width, overlay.height);
   startBtn.textContent = "开始绘画 Start Drawing"; startBtn.classList.add("off");
   setStatus("idle", "已停止 Stopped");
 }
+/* 页面隐藏、卸载或被浏览器回收时立刻交还摄像头，避免刷新后自己占自己 */
+["pagehide", "beforeunload", "freeze"].forEach(ev => window.addEventListener(ev, () => {
+  running = false;
+  try { cancelAnimationFrame(rafId); } catch(e){}
+  if (landmarker){ try { landmarker.close(); } catch(e){} landmarker = null; }
+  releaseCamera();
+}));
 /* ===== 清空画布（按钮触发，避免误判） ===== */
 function clearCanvas(){
   pushUndo();
