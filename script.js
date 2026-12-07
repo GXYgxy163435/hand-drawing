@@ -465,32 +465,62 @@ async function loop() {
 
 /* ===== 启动 / 停止 ===== */
 async function start() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showToast("此浏览器不支持摄像头调用：请用系统浏览器（Safari / Chrome）打开，不要在微信内打开");
+    setStatus("danger", "浏览器不支持摄像头 Camera unsupported");
+    return;
+  }
   try {
     if (!window.isSecureContext) throw new Error("insecure");
-    cameraStream = await navigator.mediaDevices.getUserMedia({ video: { width: 960, height: 540, facingMode: "user" } });
+    cameraStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: "user", width: { ideal: 960 }, height: { ideal: 540 } }
+    });
   } catch (err) {
-    showToast("无法访问摄像头：请使用 localhost 打开（如 VS Code Live Server）并允许摄像头权限");
+    const name = (err && err.name) || "";
+    let msg;
+    if (/MicroMessenger/i.test(navigator.userAgent)) msg = "微信内无法调用摄像头：请点右上角「···」选择“在浏览器打开”后再试";
+    else if (err && err.message === "insecure") msg = "当前不是安全连接：请用 https:// 打开（手机访问 https://hand-drawing.pages.dev/）";
+    else if (name === "NotAllowedError" || name === "PermissionDeniedError" || name === "SecurityError") msg = "摄像头权限被拒绝：请在浏览器或系统设置里允许本站使用摄像头，再点「开始绘画」重试";
+    else if (name === "NotFoundError" || name === "DevicesNotFoundError") msg = "没有检测到摄像头设备";
+    else if (name === "NotReadableError" || name === "TrackStartError") msg = "摄像头被其他程序占用（会议软件、相机等），关掉后再点「开始绘画」重试";
+    else if (name === "OverconstrainedError") msg = "摄像头不支持该分辨率，请再点一次「开始绘画」重试";
+    else msg = "摄像头启动失败：" + (name || (err && err.message) || "未知错误");
+    showToast(msg);
     setStatus("danger", "摄像头不可用 Camera unavailable");
+    startBtn.textContent = "开始绘画 Start Drawing"; startBtn.classList.add("off");
     return;
   }
   video.srcObject = cameraStream;
   await video.play().catch(() => {});
+  setStatus("idle", "加载模型 Model loading…");
   try {
-    const vision = await FilesetResolver.forVisionTasks("https://fastly.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    let vision;
     try {
-      landmarker = await HandLandmarker.createFromOptions(vision, {
-        baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task", delegate: "GPU" },
-        runningMode: "VIDEO", numHands: 1
-      });
+      vision = await FilesetResolver.forVisionTasks("assets/wasm");
     } catch (e) {
-      landmarker = await HandLandmarker.createFromOptions(vision, {
-        baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task", delegate: "CPU" },
-        runningMode: "VIDEO", numHands: 1
-      });
+      vision = await FilesetResolver.forVisionTasks("https://fastly.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
     }
+    const MODEL_REMOTE = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+    landmarker = null;
+    for (const src of ["assets/hand_landmarker.task", MODEL_REMOTE]) {
+      for (const delegate of ["GPU", "CPU"]) {
+        if (landmarker) break;
+        try {
+          landmarker = await HandLandmarker.createFromOptions(vision, {
+            baseOptions: { modelAssetPath: src, delegate: delegate },
+            runningMode: "VIDEO", numHands: 1
+          });
+        } catch (e) {}
+      }
+      if (landmarker) break;
+    }
+    if (!landmarker) throw new Error("model");
   } catch (e) {
-    showToast("MediaPipe 模型加载失败：请确认网络可访问 Google 模型存储，或开启代理");
+    if (cameraStream) { cameraStream.getTracks().forEach(t => t.stop()); cameraStream = null; }
+    video.srcObject = null;
+    showToast("手势识别模型加载失败：请检查网络后点「开始绘画」重试");
     setStatus("danger", "模型加载失败 Model failed");
+    startBtn.textContent = "开始绘画 Start Drawing"; startBtn.classList.add("off");
     return;
   }
   running = true; lastVideoTime = -1; paused = false;
@@ -751,5 +781,11 @@ document.querySelectorAll("nav .tabs button").forEach(btn => {
 /* ===== 打开页面：恢复草稿 + 自动启动摄像头 ===== */
 window.addEventListener("load", () => {
   loadDraft();
+  const isMobile = /Android|iPhone|iPad|iPod|Mobile|HarmonyOS/i.test(navigator.userAgent);
+  if (isMobile) {
+    setStatus("idle", "点「开始绘画」授权摄像头 Tap Start to allow camera");
+    showToast("请点「开始绘画 Start Drawing」授权摄像头（手机浏览器需手动触发）");
+    return;
+  }
   setTimeout(start, 400);
 });
