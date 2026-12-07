@@ -23,14 +23,20 @@
     <aside class="left">
       <button class="btn" id="startBtn">开始绘画 Start Drawing</button>
       <button class="btn clear" id="clearBtn">清空画布 Clear Canvas</button>
-      <button class="btn undo" id="undoBtn">撤销上一步 Undo</button>
+      <div class="btn-pair">
+        <button class="btn undo" id="undoBtn">撤销 Undo</button>
+        <button class="btn undo" id="redoBtn">重做 Redo</button>
+      </div>
       <div class="status-card">
         <div class="row"><span class="dot" id="statusDot"></span><span id="statusText">等待手势 Waiting</span></div>
+        <div class="hint-line" id="pauseHint">双指可暂停 / 恢复</div>
       </div>
       <div class="gesture-list" id="gestureHelp">
         <b>手势指令 Gestures</b><br>
         · 抬手食指 · 绘制线条 Draw with index finger<br>
-        · 点击清空按钮 · 清空画布 Clear canvas with button<br>
+        · 食指 + 中指 · 暂停 / 恢复绘制 Two fingers to pause<br>
+        · 拇指食指捏合 · 轮换工具 Pinch to switch tool<br>
+        · 握拳 0.6 秒 · 清空画布（可撤销）Fist 0.6s to clear<br>
         · 摊开手掌 1 秒 · 导出图片 Open palm 1s to export
       </div>
     </aside>
@@ -42,8 +48,33 @@
         <canvas class="overlay" id="overlay"></canvas>
         <div class="cam-label">Live Camera + Hand Landmark Tracking</div>
       </div>
-      <div class="draw-wrap">
-        <canvas id="drawCanvas"></canvas>
+      <div class="draw-wrap" id="drawWrap">
+        <div class="float-bar" id="floatBar">
+          <button type="button" data-act="undo" title="撤销 Ctrl+Z" aria-label="撤销">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 7 4 12l5 5"/><path d="M4 12h9a5.5 5.5 0 0 1 0 11H9"/></svg>
+          </button>
+          <button type="button" data-act="redo" title="重做 Ctrl+Shift+Z" aria-label="重做">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 7 20 12l-5 5"/><path d="M20 12h-9a5.5 5.5 0 0 0 0 11H15"/></svg>
+          </button>
+          <span class="bar-sep"></span>
+          <button type="button" data-act="clear" title="清空画布" aria-label="清空">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16"/><path d="M7 7V5h10v2"/><path d="M6 7l1 13h10l1-13"/></svg>
+          </button>
+          <button type="button" data-act="export" title="导出 PNG" aria-label="导出">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11"/><path d="M8 11l4 4 4-4"/><path d="M5 19h14"/></svg>
+          </button>
+          <button type="button" data-act="save" title="保存草稿 Ctrl+S" aria-label="保存">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h11l3 3v13H5z"/><path d="M8 4v5h7V4"/><path d="M8 14h8v6H8z"/></svg>
+          </button>
+          <span class="bar-sep"></span>
+          <button type="button" data-act="fullscreen" title="全屏画布" aria-label="全屏">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5"/><path d="M20 15v5h-5"/><path d="M15 4h5v5"/><path d="M9 20H4v-5"/></svg>
+          </button>
+        </div>
+        <div class="canvas-stack" id="canvasStack">
+          <canvas id="drawCanvas"></canvas>
+          <canvas class="grid-overlay" id="gridCanvas"></canvas>
+        </div>
       </div>
     </section>
 
@@ -57,6 +88,16 @@
         <button type="button" data-tool="rect">矩形</button>
         <button type="button" data-tool="ellipse">圆形</button>
         <button type="button" data-tool="text">文字</button>
+      </div>
+      <div class="setting">
+        <div class="lbl"><span>笔刷预设 Brush Preset</span><b id="presetName">钢笔</b></div>
+        <div class="seg preset" id="presetSeg">
+          <button type="button" data-preset="pen" class="on">钢笔</button>
+          <button type="button" data-preset="pencil">铅笔</button>
+          <button type="button" data-preset="marker">马克</button>
+          <button type="button" data-preset="highlighter">荧光</button>
+          <button type="button" data-preset="spray">喷枪</button>
+        </div>
       </div>
       <div class="setting">
         <div class="lbl"><span>画笔颜色 Pen Color</span><b id="penName">石墨</b></div>
@@ -102,15 +143,39 @@
           <button type="button" data-fill="1">填充</button>
         </div>
       </div>
+      <div class="setting">
+        <div class="lbl"><span>镜像绘制 Symmetry</span><b id="symName">关闭</b></div>
+        <div class="seg" id="symSeg">
+          <button type="button" data-sym="off" class="on">关闭</button>
+          <button type="button" data-sym="v">左右</button>
+          <button type="button" data-sym="h">上下</button>
+          <button type="button" data-sym="both">双向</button>
+        </div>
+      </div>
+      <div class="setting">
+        <div class="lbl"><span>画布辅助 Canvas Aids</span></div>
+        <div class="aid-row">
+          <button type="button" class="chip on" id="gridToggle" aria-pressed="true">网格</button>
+          <button type="button" class="chip" id="thirdsToggle" aria-pressed="false">三分线</button>
+        </div>
+      </div>
+      <div class="setting last">
+        <div class="lbl"><span>画布底色 Background</span></div>
+        <div class="seg" id="bgSeg">
+          <button type="button" data-bg="#FFFFFF" class="on">白</button>
+          <button type="button" data-bg="#111113">黑</button>
+          <button type="button" data-bg="transparent">透明</button>
+        </div>
+      </div>
     </aside>
   </div>
 
   <!-- 功能卡片 -->
   <div class="cards">
     <div class="card">
-      <div class="en">Gesture commands & clear button</div>
-      <h4>手势指令与一键清空</h4>
-      <p>食指抬起 = 画笔；点击“清空画布”按钮 = 一键清空；摊开手掌并停留 1 秒 = 导出当前画作为图片。</p>
+      <div class="en">Gesture commands & floating tool bar</div>
+      <h4>手势指令与浮动工具条</h4>
+      <p>食指抬起 = 画笔；食指加中指 = 暂停或恢复；拇指食指捏合 = 轮换工具；握拳 0.6 秒 = 清空（可撤销）；摊开手掌 1 秒 = 导出图片。画布上方的浮动条可一键撤销、重做、清空、导出、保存草稿与全屏。</p>
     </div>
     <div class="card">
       <div class="en">Fingertip-to-canvas mapping</div>
@@ -118,9 +183,9 @@
       <p>MediaPipe 每帧读取 21 个手部关键点，食指指尖的空间坐标被连续映射为画布上的笔迹。</p>
     </div>
     <div class="card">
-      <div class="en">6 tools & 12 colors</div>
-      <h4>画笔工具与 12 色色卡</h4>
-      <p>画笔、橡皮、直线、矩形、圆形与文字六种工具；12 色色卡；笔触、透明度、形状填充、灵敏度与画布尺寸均可实时调节，支持撤销。</p>
+      <div class="en">6 tools · 5 brushes · aids</div>
+      <h4>工具、笔刷与画布辅助</h4>
+      <p>画笔、橡皮、直线、矩形、圆形与文字六种工具；钢笔、铅笔、马克、荧光、喷枪五种笔刷手感；左右 / 上下 / 双向镜像绘制；网格与三分线参考；白、黑、透明三种底色；笔触、透明度、灵敏度、画布尺寸实时可调。</p>
     </div>
   </div>
 </main>

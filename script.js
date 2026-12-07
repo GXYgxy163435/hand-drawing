@@ -3,126 +3,335 @@ import { FilesetResolver, HandLandmarker } from "https://fastly.jsdelivr.net/npm
 /* ===== 元素引用 ===== */
 const $ = (id) => document.getElementById(id);
 const video = $("video"), overlay = $("overlay"), drawCanvas = $("drawCanvas");
+const gridCanvas = $("gridCanvas"), canvasStack = $("canvasStack"), drawWrap = $("drawWrap");
 const startBtn = $("startBtn"), statusDot = $("statusDot"), statusText = $("statusText");
-const toastEl = $("toast"), gestureHelp = $("gestureHelp");
+const toastEl = $("toast"), gestureHelp = $("gestureHelp"), pauseHint = $("pauseHint");
 
 /* ===== 状态 ===== */
 let landmarker = null, cameraStream = null, running = false, rafId = 0;
 let lastVideoTime = -1, results = null;
-let mode = "idle";              // idle | drawing | clearing | exporting
+let mode = "idle", paused = false;          // idle | drawing | exporting | fisthold | paused
 let penColor = "#1C1C1E", strokeW = 4, smoothK = 0.7;
 let tool = "brush", dragging = false, startPt = null, snapCanvas = null;
-let opacity = 1, fillShapes = false, undoStack = [];
+let opacity = 1, fillShapes = false;
+let undoStack = [], redoStack = [];
+let prevTip = null, lastMode = "", palmStart = 0, fistStart = 0;
+let gestureCount = 0, stableGesture = "";
+let preset = "pen";                          // pen | pencil | marker | highlighter | spray
+let symmetry = "off";                        // off | v | h | both
+let showGrid = true, showThirds = false;
+let bgColor = "#FFFFFF";
 
-/* ===== 撤销栈（每次完成一笔/固定形状/添加文字/清空前存档，上限 20 步） ===== */
-function pushUndo(){
-  const c = document.createElement("canvas");
-  c.width = drawW; c.height = drawH;
-  c.getContext("2d").drawImage(drawCanvas, 0, 0);
-  undoStack.push(c);
-  if (undoStack.length > 20) undoStack.shift();
-}
-function undo(){
-  if (!undoStack.length){ showToast("没有可撤销的操作"); return; }
-  dctx.drawImage(undoStack.pop(), 0, 0);
-  prevTip = null;
-  showToast("已撤销 Undo");
-}
-let prevTip = null;             // 上一帧指尖坐标（平滑用）
-let lastMode = "";              // 模式变化检测
-let palmStart = 0;              // 摊开计时起点
+const MAX_UNDO = 24;
+const PRESETS = {
+  pen:         { name: "钢笔", widthK: 1,    alphaK: 1 },
+  pencil:      { name: "铅笔", widthK: 0.8,  alphaK: 0.70 },
+  marker:      { name: "马克", widthK: 1.5,  alphaK: 0.88 },
+  highlighter: { name: "荧光", widthK: 2.4,  alphaK: 0.30 },
+  spray:       { name: "喷枪", widthK: 1,    alphaK: 0.55 }
+};
 
-/* ===== 画布初始化 ===== */
+/* ===== 画布初始化（画布本身透明，底色由 CSS 承载） ===== */
 const dctx = drawCanvas.getContext("2d");
+const gctx = gridCanvas.getContext("2d");
 let drawW = 900, drawH = 600;
-function initDrawCanvas(w, h){
+
+function initDrawCanvas(w, h, opts) {
+  const withDemo = !opts || opts.demo !== false;
   drawW = w; drawH = h;
   drawCanvas.width = w; drawCanvas.height = h;
+  gridCanvas.width = w; gridCanvas.height = h;
   drawCanvas.style.aspectRatio = w + "/" + h;
   dctx.lineCap = "round"; dctx.lineJoin = "round";
-  dctx.fillStyle = "#FFFFFF"; dctx.fillRect(0, 0, w, h);
-  drawDemo();
+  dctx.clearRect(0, 0, w, h);
+  undoStack = []; redoStack = [];
   prevTip = null;
-  undoStack = []; // 画布尺寸变化后旧快照失效，清空撤销栈
+  if (withDemo && bgColor === "#FFFFFF") drawDemo();
+  applyCanvasBackground();
+  drawGuides();
 }
 initDrawCanvas(900, 600);
 
-/* ===== 示例绘制效果（打开画布即可见） ===== */
-function demoPath(pts, color, width){
+/* ===== 底色与参考线 ===== */
+function applyCanvasBackground() {
+  if (bgColor === "transparent") {
+    canvasStack.classList.add("checker");
+    canvasStack.style.backgroundColor = "";
+  } else {
+    canvasStack.classList.remove("checker");
+    canvasStack.style.backgroundColor = bgColor;
+  }
+}
+
+function drawGuides() {
+  gctx.clearRect(0, 0, drawW, drawH);
+  if (!showGrid && !showThirds) return;
+  const dark = bgColor === "#111113";
+  gctx.save();
+  if (showGrid) {
+    const step = Math.max(24, Math.round(drawW / 24));
+    gctx.strokeStyle = dark ? "rgba(255,255,255,.14)" : "rgba(28,28,30,.09)";
+    gctx.lineWidth = 1;
+    gctx.beginPath();
+    for (let x = step; x < drawW; x += step) { gctx.moveTo(x + .5, 0); gctx.lineTo(x + .5, drawH); }
+    for (let y = step; y < drawH; y += step) { gctx.moveTo(0, y + .5); gctx.lineTo(drawW, y + .5); }
+    gctx.stroke();
+  }
+  if (showThirds) {
+    gctx.strokeStyle = dark ? "rgba(160,119,233,.60)" : "rgba(160,119,233,.52)";
+    gctx.lineWidth = 1.2;
+    gctx.setLineDash([7, 7]);
+    gctx.beginPath();
+    for (const k of [1 / 3, 2 / 3]) {
+      gctx.moveTo(drawW * k, 0); gctx.lineTo(drawW * k, drawH);
+      gctx.moveTo(0, drawH * k); gctx.lineTo(drawW, drawH * k);
+    }
+    gctx.stroke();
+    gctx.setLineDash([]);
+    gctx.strokeStyle = dark ? "rgba(160,119,233,.85)" : "rgba(160,119,233,.75)";
+    gctx.beginPath();
+    gctx.moveTo(drawW / 2, drawH / 2 - 9); gctx.lineTo(drawW / 2, drawH / 2 + 9);
+    gctx.moveTo(drawW / 2 - 9, drawH / 2); gctx.lineTo(drawW / 2 + 9, drawH / 2);
+    gctx.stroke();
+  }
+  gctx.restore();
+}
+
+/* ===== 撤销 / 重做 ===== */
+function snapshotCanvas() {
+  const c = document.createElement("canvas");
+  c.width = drawW; c.height = drawH;
+  c.getContext("2d").drawImage(drawCanvas, 0, 0);
+  return c;
+}
+function pushUndo() {
+  undoStack.push(snapshotCanvas());
+  if (undoStack.length > MAX_UNDO) undoStack.shift();
+  redoStack = [];
+}
+function restoreFrom(c) {
+  dctx.save();
+  dctx.setTransform(1, 0, 0, 1, 0, 0);
+  dctx.clearRect(0, 0, drawW, drawH);
+  dctx.drawImage(c, 0, 0);
+  dctx.restore();
+  prevTip = null;
+}
+function undo() {
+  if (!undoStack.length) { showToast("没有可撤销的操作"); return; }
+  redoStack.push(snapshotCanvas());
+  if (redoStack.length > MAX_UNDO) redoStack.shift();
+  restoreFrom(undoStack.pop());
+  showToast("已撤销 Undo");
+}
+function redo() {
+  if (!redoStack.length) { showToast("没有可重做的操作"); return; }
+  undoStack.push(snapshotCanvas());
+  if (undoStack.length > MAX_UNDO) undoStack.shift();
+  restoreFrom(redoStack.pop());
+  showToast("已重做 Redo");
+}
+
+/* ===== 示例绘制效果（仅白底首次可见） ===== */
+function demoPath(pts, color, width) {
   dctx.strokeStyle = color; dctx.lineWidth = width;
   dctx.beginPath();
   dctx.moveTo(pts[0].x * drawW, pts[0].y * drawH);
-  for (let i = 1; i < pts.length; i++){
-    const a = pts[i-1], b = pts[i];
-    dctx.quadraticCurveTo(((a.x+b.x)/2) * drawW, ((a.y+b.y)/2) * drawH, b.x * drawW, b.y * drawH);
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1], b = pts[i];
+    dctx.quadraticCurveTo(((a.x + b.x) / 2) * drawW, ((a.y + b.y) / 2) * drawH, b.x * drawW, b.y * drawH);
   }
   dctx.stroke();
 }
-function drawDemo(){
-  demoPath([{x:.10,y:.64},{x:.22,y:.46},{x:.36,y:.58},{x:.48,y:.38},{x:.60,y:.50},{x:.72,y:.32},{x:.84,y:.42}], "#A077E9", 3);
-  demoPath([{x:.24,y:.80},{x:.38,y:.68},{x:.50,y:.76},{x:.62,y:.62},{x:.76,y:.70}], "#1C1C1E", 2.5);
+function drawDemo() {
+  demoPath([{ x: .10, y: .64 }, { x: .22, y: .46 }, { x: .36, y: .58 }, { x: .48, y: .38 }, { x: .60, y: .50 }, { x: .72, y: .32 }, { x: .84, y: .42 }], "#A077E9", 3);
+  demoPath([{ x: .24, y: .80 }, { x: .38, y: .68 }, { x: .50, y: .76 }, { x: .62, y: .62 }, { x: .76, y: .70 }], "#1C1C1E", 2.5);
 }
 
 /* ===== 手势判定（MediaPipe 21 关键点） ===== */
-function fingersState(lm){
-  // 手指伸直：指尖到手腕的距离 明显大于 中间指节(PIP)到手腕的距离。
-  // 用距离比而非 Y 坐标，对手部倾斜 / 翻转更鲁棒，避免食指被误判为弯曲。
+function fingersState(lm) {
   const w = lm[0];
   const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
   const ext4 = [
-    dist(lm[8],  w) > dist(lm[6],  w) * 1.08,   // 食指 index
-    dist(lm[12], w) > dist(lm[10], w) * 1.08,   // 中指 middle
-    dist(lm[16], w) > dist(lm[14], w) * 1.08,   // 无名指 ring
-    dist(lm[20], w) > dist(lm[18], w) * 1.08    // 小指 pinky
+    dist(lm[8], w) > dist(lm[6], w) * 1.08,    // 食指
+    dist(lm[12], w) > dist(lm[10], w) * 1.08,  // 中指
+    dist(lm[16], w) > dist(lm[14], w) * 1.08,  // 无名指
+    dist(lm[20], w) > dist(lm[18], w) * 1.08   // 小指
   ];
-  // 拇指张开：拇指尖明显离开掌心基准（相对掌宽）
   const thumbOut = dist(lm[4], lm[2]) > dist(lm[0], lm[2]) * 0.5;
   return { ext4, thumbOut, four: ext4.filter(Boolean).length };
 }
 
-function decideGesture(lm){
+function decideGesture(lm) {
   const fs = fingersState(lm);
-  // 1) 摊开导出：五指全伸、拇指张开、指尖分散（严格判定，避免误触发）
+  const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  const palmW = dist(lm[0], lm[9]) || 0.0001;
+
+  // 1) 摊开导出：五指全伸、拇指张开、指尖分散
   if (fs.four === 4 && fs.thumbOut) {
     const spread = [
-      Math.hypot(lm[8].x-lm[12].x, lm[8].y-lm[12].y),
-      Math.hypot(lm[12].x-lm[16].x, lm[12].y-lm[16].y),
-      Math.hypot(lm[16].x-lm[20].x, lm[16].y-lm[20].y)
+      Math.hypot(lm[8].x - lm[12].x, lm[8].y - lm[12].y),
+      Math.hypot(lm[12].x - lm[16].x, lm[12].y - lm[16].y),
+      Math.hypot(lm[16].x - lm[20].x, lm[16].y - lm[20].y)
     ].filter(d => d < 0.06).length;
     if (spread === 0) return "export";
   }
-  // 2) 绘画：只要食指伸直即持续绘制（其余手指、拇指姿态不再约束，避免画线断触）
+  // 2) 握拳：四指全弯 + 拇指收拢
+  if (fs.four === 0 && !fs.thumbOut) return "fist";
+  // 3) 双指（食指 + 中指，其余收起）= 暂停 / 恢复
+  if (fs.ext4[0] && fs.ext4[1] && !fs.ext4[2] && !fs.ext4[3]) return "pause";
+  // 4) 拇指食指捏合（其余收起）= 轮换工具
+  if (dist(lm[4], lm[8]) < palmW * 0.55 && !fs.ext4[2] && !fs.ext4[3]) return "pinch";
+  // 5) 食指伸直 = 绘制
   if (fs.ext4[0]) return "draw";
-  // 3) 其他姿态（含握拳）：无动作，清空由按钮控制
   return "idle";
 }
 
 /* ===== 指尖坐标 → 画布坐标 ===== */
-function tipToCanvas(lm){
+function tipToCanvas(lm) {
   const sx = drawW / video.videoWidth, sy = drawH / video.videoHeight;
   return { x: lm[8].x * video.videoWidth * sx, y: lm[8].y * video.videoHeight * sy };
 }
 
-/* ===== 模式执行（带稳定帧防抖：避免瞬时误判触发清空） ===== */
-let gestureCount = 0, stableGesture = "";
-function applyMode(g, lm){
+/* ===== 镜像绘制包装 ===== */
+function withMirror(fn) {
+  const modes = [[1, 1, 0, 0]];
+  if (symmetry === "v" || symmetry === "both") modes.push([-1, 1, drawW, 0]);
+  if (symmetry === "h" || symmetry === "both") modes.push([1, -1, 0, drawH]);
+  if (symmetry === "both") modes.push([-1, -1, drawW, drawH]);
+  for (const m of modes) {
+    dctx.save();
+    dctx.setTransform(m[0], 0, 0, m[1], m[2], m[3]);
+    fn();
+    dctx.restore();
+  }
+}
+
+/* ===== 笔刷与线段绘制 ===== */
+function sprayDots(b) {
+  const r = Math.max(6, strokeW * 1.9);
+  const n = 10 + Math.round(strokeW * 1.2);
+  dctx.fillStyle = penColor;
+  for (let i = 0; i < n; i++) {
+    const ang = Math.random() * Math.PI * 2, rad = Math.random() * r;
+    dctx.globalAlpha = opacity * PRESETS.spray.alphaK * (0.25 + Math.random() * 0.55);
+    dctx.beginPath();
+    dctx.arc(b.x + Math.cos(ang) * rad, b.y + Math.sin(ang) * rad, Math.max(0.7, strokeW * 0.16), 0, Math.PI * 2);
+    dctx.fill();
+  }
+}
+
+function drawStrokeSegment(a, b) {
+  const P = PRESETS[preset] || PRESETS.pen;
+  withMirror(() => {
+    dctx.save();
+    if (tool === "eraser") {
+      dctx.globalCompositeOperation = "destination-out";
+      dctx.globalAlpha = 1;
+      dctx.strokeStyle = "rgba(0,0,0,1)";
+      dctx.lineWidth = strokeW * 2;
+    } else {
+      dctx.globalCompositeOperation = "source-over";
+      dctx.globalAlpha = opacity * P.alphaK;
+      dctx.strokeStyle = penColor;
+      dctx.lineWidth = strokeW * P.widthK;
+    }
+    if (preset === "spray" && tool === "brush") {
+      sprayDots(b);
+      dctx.restore();
+      return;
+    }
+    dctx.beginPath();
+    dctx.moveTo(a.x, a.y);
+    dctx.lineTo(b.x, b.y);
+    dctx.stroke();
+    if (preset === "pencil" && tool === "brush") {
+      dctx.globalAlpha = opacity * 0.26;
+      dctx.lineWidth = Math.max(0.6, strokeW * 0.45);
+      dctx.beginPath();
+      dctx.moveTo(a.x, a.y);
+      dctx.lineTo(b.x, b.y);
+      dctx.stroke();
+    }
+    dctx.restore();
+  });
+}
+
+function drawShapeTo(t) {
+  const P = PRESETS[preset] || PRESETS.pen;
+  dctx.save();
+  dctx.setTransform(1, 0, 0, 1, 0, 0);
+  dctx.clearRect(0, 0, drawW, drawH);
+  dctx.drawImage(snapCanvas, 0, 0);
+  dctx.restore();
+  withMirror(() => {
+    dctx.save();
+    dctx.globalAlpha = opacity * P.alphaK;
+    dctx.strokeStyle = penColor;
+    dctx.fillStyle = penColor;
+    dctx.lineWidth = strokeW * P.widthK;
+    if (tool === "line") {
+      dctx.beginPath(); dctx.moveTo(startPt.x, startPt.y); dctx.lineTo(t.x, t.y); dctx.stroke();
+    } else if (tool === "rect") {
+      const rx = Math.min(startPt.x, t.x), ry = Math.min(startPt.y, t.y);
+      const rw = Math.abs(t.x - startPt.x), rh = Math.abs(t.y - startPt.y);
+      if (fillShapes) dctx.fillRect(rx, ry, rw, rh);
+      dctx.strokeRect(rx, ry, rw, rh);
+    } else {
+      const cx = (startPt.x + t.x) / 2, cy = (startPt.y + t.y) / 2;
+      const rx = Math.abs(t.x - startPt.x) / 2, ry = Math.abs(t.y - startPt.y) / 2;
+      dctx.beginPath(); dctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+      if (fillShapes) dctx.fill();
+      dctx.stroke();
+    }
+    dctx.restore();
+  });
+}
+
+/* ===== 模式执行（稳定帧防抖） ===== */
+function applyMode(g, lm) {
   if (g === stableGesture) gestureCount++;
   else {
     stableGesture = g; gestureCount = 1;
-    lastMode = ""; mode = "idle"; prevTip = null;
+    lastMode = ""; mode = "idle"; prevTip = null; fistStart = 0;
   }
-  // 各手势需连续稳定帧数：绘画 3 帧防闪断，摊开 6 帧防误导出
-  const need = g === "draw" ? 3 : g === "export" ? 6 : 1;
+  const need = g === "draw" ? 3 : g === "export" ? 6 : g === "fist" ? 8 : g === "pause" ? 4 : g === "pinch" ? 5 : 1;
   if (gestureCount < need) return;
-  if (g !== lastMode){
-    // 进入新模式的单次动作
+
+  if (g !== lastMode) {
+    /* ---- 新动作 ---- */
     if (g === "export") {
-      palmStart = performance.now();
-      mode = "exporting"; setStatus("danger", "保持摊开 1 秒导出… Hold palm");
+      if (lastMode === "exportdone") { lastMode = "export"; return; }
+      lastMode = "export"; mode = "exporting"; palmStart = performance.now();
+      setStatus("danger", "保持摊开 1 秒导出… Hold palm");
       showToast("摊开手掌并保持 1 秒导出");
-    } else if (g === "draw") {
+      return;
+    }
+    if (g === "fist") {
+      if (lastMode === "fistdone") { lastMode = "fist"; return; }
+      lastMode = "fist"; mode = "fisthold"; fistStart = performance.now();
+      setStatus("danger", "握拳清空中… Fist to clear");
+      showToast("保持握拳 0.6 秒清空（可撤销）");
+      return;
+    }
+    if (g === "pause") {
+      lastMode = "pause";
+      paused = !paused;
+      mode = paused ? "paused" : "idle";
+      setStatus(paused ? "danger" : "idle", paused ? "已暂停 Paused" : "继续绘制 Resume");
+      pauseHint.textContent = paused ? "再伸两指恢复绘制" : "双指可暂停 / 恢复";
+      showToast(paused ? "已暂停手势绘制" : "已恢复手势绘制");
+      return;
+    }
+    if (g === "pinch") {
+      lastMode = "pinch"; prevTip = null;
+      cycleTool();
+      return;
+    }
+    if (g === "draw") {
+      if (paused) { lastMode = "drawpaused"; mode = "idle"; return; }
       if (tool === "text") {
-        // 文字工具：一次手势在指尖位置放置一段文字
+        lastMode = "text"; mode = "idle";
         const tp = tipToCanvas(lm);
         const txt = window.prompt("输入要添加到画布的文字 / Text to add:", "");
         if (txt && txt.trim()) {
@@ -136,30 +345,44 @@ function applyMode(g, lm){
           pushUndo();
           showToast("已添加文字 Text added");
         }
-        mode = "idle"; setStatus("idle", "等待手势 Waiting"); prevTip = null;
-        lastMode = "textdone"; // 本次手势剩余帧不再重复放置
+        setStatus("idle", "等待手势 Waiting");
         return;
       }
+      lastMode = "draw";
       prevTip = tipToCanvas(lm);
-      mode = "drawing"; setStatus("drawing", "绘画中 Drawing");
+      mode = "drawing";
+      setStatus("drawing", "绘画中 Drawing");
       dragging = false; startPt = null; snapCanvas = null;
-    } else {
-      // 手势结束：固定形状 / 画线完成 → 存一次撤销快照
-      if (lastMode === "draw") pushUndo();
-      if (dragging) { dragging = false; snapCanvas = null; startPt = null; }
-      mode = "idle"; setStatus("idle", "等待手势 Waiting"); prevTip = null;
+      return;
     }
-    lastMode = g;
-  } else if (g === "export" && mode === "exporting"){
+    /* idle：手势结束 */
+    if (lastMode === "draw") pushUndo();
+    if (dragging) { dragging = false; snapCanvas = null; startPt = null; }
+    lastMode = g; mode = "idle"; prevTip = null;
+    setStatus("idle", paused ? "已暂停 Paused" : "等待手势 Waiting");
+    return;
+  }
+
+  /* ---- 持续动作 ---- */
+  if (g === "export" && mode === "exporting") {
     if (performance.now() - palmStart >= 1000) {
       exportPNG();
-      lastMode = ""; mode = "idle"; setStatus("idle", "已导出 Exported");
+      lastMode = "exportdone"; mode = "idle";
+      setStatus("idle", "已导出 Exported");
     }
-  } else if (g === "draw"){
+    return;
+  }
+  if (g === "fist" && mode === "fisthold") {
+    if (performance.now() - fistStart >= 600) {
+      clearCanvas();
+      lastMode = "fistdone"; mode = "idle";
+      setStatus("idle", "画布已清空 Cleared");
+    }
+    return;
+  }
+  if (g === "draw") {
+    if (paused || tool === "text") return;
     const t = tipToCanvas(lm);
-    // 文字工具：静默等待手势结束，不重复弹窗
-    if (tool === "text") return;
-    // 形状工具：拖拽绘制（直线 / 矩形 / 圆形）
     if (tool === "line" || tool === "rect" || tool === "ellipse") {
       if (!dragging) {
         dragging = true; startPt = t;
@@ -168,38 +391,16 @@ function applyMode(g, lm){
         snapCanvas.getContext("2d").drawImage(drawCanvas, 0, 0);
         return;
       }
-      dctx.save();
-      dctx.drawImage(snapCanvas, 0, 0);
-      dctx.globalAlpha = opacity;
-      dctx.strokeStyle = penColor; dctx.lineWidth = strokeW;
-      if (tool === "line") {
-        dctx.beginPath(); dctx.moveTo(startPt.x, startPt.y); dctx.lineTo(t.x, t.y); dctx.stroke();
-      } else if (tool === "rect") {
-        const rx = Math.min(startPt.x, t.x), ry = Math.min(startPt.y, t.y), rw = Math.abs(t.x - startPt.x), rh = Math.abs(t.y - startPt.y);
-        if (fillShapes){ dctx.fillStyle = penColor; dctx.fillRect(rx, ry, rw, rh); }
-        dctx.strokeRect(rx, ry, rw, rh);
-      } else {
-        dctx.beginPath();
-        dctx.ellipse((startPt.x + t.x) / 2, (startPt.y + t.y) / 2, Math.abs(t.x - startPt.x) / 2, Math.abs(t.y - startPt.y) / 2, 0, 0, Math.PI * 2);
-        if (fillShapes){ dctx.fillStyle = penColor; dctx.fill(); }
-        dctx.stroke();
-      }
-      dctx.restore();
+      drawShapeTo(t);
       return;
     }
-    // 画笔 / 橡皮：连续绘制；指尖跳变过大（关键点闪断重连）时断线重起
-    if (prevTip){
+    if (prevTip) {
       const jump = Math.hypot(t.x - prevTip.x, t.y - prevTip.y);
       if (jump > Math.max(drawW, drawH) * 0.25) prevTip = null;
       else {
         const nx = prevTip.x + (t.x - prevTip.x) * smoothK;
         const ny = prevTip.y + (t.y - prevTip.y) * smoothK;
-        dctx.save();
-        dctx.globalAlpha = opacity;
-        dctx.strokeStyle = tool === "eraser" ? "#FFFFFF" : penColor;
-        dctx.lineWidth = tool === "eraser" ? strokeW * 2 : strokeW;
-        dctx.beginPath(); dctx.moveTo(prevTip.x, prevTip.y); dctx.lineTo(nx, ny); dctx.stroke();
-        dctx.restore();
+        drawStrokeSegment(prevTip, { x: nx, y: ny });
         prevTip = { x: nx, y: ny };
       }
     }
@@ -208,43 +409,53 @@ function applyMode(g, lm){
 }
 
 /* ===== 状态 UI ===== */
-function setStatus(state, text){
+function setStatus(state, text) {
   statusDot.className = "dot" + (state === "drawing" ? " drawing" : state === "danger" ? " warning" : "");
   statusText.textContent = text;
 }
 let toastTimer = 0;
-function showToast(msg){
-  toastEl.textContent = msg; toastEl.classList.add("show");
-  clearTimeout(toastTimer); toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2000);
+function showToast(msg) {
+  toastEl.textContent = msg;
+  toastEl.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2000);
 }
 
 /* ===== 绘制关键点叠加层 ===== */
-function drawOverlay(lm){
+function drawOverlay(lm) {
   const r = overlay.getBoundingClientRect();
-  if (overlay.width !== Math.round(r.width * devicePixelRatio)){
+  if (overlay.width !== Math.round(r.width * devicePixelRatio)) {
     overlay.width = Math.round(r.width * devicePixelRatio);
     overlay.height = Math.round(r.height * devicePixelRatio);
   }
   const octx = overlay.getContext("2d");
   octx.clearRect(0, 0, overlay.width, overlay.height);
   if (!lm) return;
-  octx.save(); octx.scale(overlay.width / video.videoWidth, overlay.height / video.videoHeight);
-  const CONNECT = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+  octx.save();
+  octx.scale(overlay.width / video.videoWidth, overlay.height / video.videoHeight);
+  const CONNECT = [[0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [5, 9], [9, 10], [10, 11], [11, 12], [9, 13], [13, 14], [14, 15], [15, 16], [13, 17], [17, 18], [18, 19], [19, 20], [0, 17]];
   octx.strokeStyle = "rgba(255,255,255,.28)"; octx.lineWidth = 1.2;
   octx.beginPath();
-  for (const [a,b] of CONNECT){ octx.moveTo(lm[a].x*video.videoWidth, lm[a].y*video.videoHeight); octx.lineTo(lm[b].x*video.videoWidth, lm[b].y*video.videoHeight); }
+  for (const [a, b] of CONNECT) {
+    octx.moveTo(lm[a].x * video.videoWidth, lm[a].y * video.videoHeight);
+    octx.lineTo(lm[b].x * video.videoWidth, lm[b].y * video.videoHeight);
+  }
   octx.stroke();
   octx.fillStyle = "rgba(255,255,255,.65)";
-  for (const p of lm){ octx.beginPath(); octx.arc(p.x*video.videoWidth, p.y*video.videoHeight, 2.4, 0, Math.PI*2); octx.fill(); }
+  for (const p of lm) {
+    octx.beginPath();
+    octx.arc(p.x * video.videoWidth, p.y * video.videoHeight, 2.4, 0, Math.PI * 2);
+    octx.fill();
+  }
   octx.restore();
 }
 
 /* ===== 主循环 ===== */
-async function loop(){
+async function loop() {
   if (!running) return;
-  if (video.readyState >= 2 && lastVideoTime !== video.currentTime){
+  if (video.readyState >= 2 && lastVideoTime !== video.currentTime) {
     lastVideoTime = video.currentTime;
-    try { results = landmarker.detectForVideo(video, performance.now()); } catch(e){}
+    try { results = landmarker.detectForVideo(video, performance.now()); } catch (e) {}
   }
   const lm = results && results.landmarks && results.landmarks[0];
   drawOverlay(lm);
@@ -253,17 +464,17 @@ async function loop(){
 }
 
 /* ===== 启动 / 停止 ===== */
-async function start(){
+async function start() {
   try {
     if (!window.isSecureContext) throw new Error("insecure");
     cameraStream = await navigator.mediaDevices.getUserMedia({ video: { width: 960, height: 540, facingMode: "user" } });
-  } catch(err){
+  } catch (err) {
     showToast("无法访问摄像头：请使用 localhost 打开（如 VS Code Live Server）并允许摄像头权限");
     setStatus("danger", "摄像头不可用 Camera unavailable");
     return;
   }
   video.srcObject = cameraStream;
-  await video.play().catch(()=>{});
+  await video.play().catch(() => {});
   try {
     const vision = await FilesetResolver.forVisionTasks("https://fastly.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
     try {
@@ -271,63 +482,142 @@ async function start(){
         baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task", delegate: "GPU" },
         runningMode: "VIDEO", numHands: 1
       });
-    } catch(e){
+    } catch (e) {
       landmarker = await HandLandmarker.createFromOptions(vision, {
         baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task", delegate: "CPU" },
         runningMode: "VIDEO", numHands: 1
       });
     }
-  } catch(e){
+  } catch (e) {
     showToast("MediaPipe 模型加载失败：请确认网络可访问 Google 模型存储，或开启代理");
     setStatus("danger", "模型加载失败 Model failed");
     return;
   }
-  running = true; lastVideoTime = -1;
+  running = true; lastVideoTime = -1; paused = false;
   startBtn.textContent = "停止绘画 Stop"; startBtn.classList.remove("off");
   setStatus("idle", "就绪 · 抬手开始 Ready");
   loop();
 }
-function stop(){
+function stop() {
   running = false; cancelAnimationFrame(rafId);
-  if (cameraStream){ cameraStream.getTracks().forEach(t => t.stop()); cameraStream = null; }
+  paused = false;
+  if (cameraStream) { cameraStream.getTracks().forEach(t => t.stop()); cameraStream = null; }
   video.srcObject = null;
   overlay.getContext("2d").clearRect(0, 0, overlay.width, overlay.height);
   startBtn.textContent = "开始绘画 Start Drawing"; startBtn.classList.add("off");
   setStatus("idle", "已停止 Stopped");
+  pauseHint.textContent = "双指可暂停 / 恢复";
 }
-/* ===== 清空画布（按钮触发，避免误判） ===== */
-function clearCanvas(){
+
+/* ===== 清空画布 ===== */
+function clearCanvas() {
   pushUndo();
-  dctx.fillStyle = "#FFFFFF"; dctx.fillRect(0, 0, drawW, drawH);
-  prevTip = null;
-  mode = "idle";
+  dctx.save();
+  dctx.setTransform(1, 0, 0, 1, 0, 0);
+  dctx.clearRect(0, 0, drawW, drawH);
+  dctx.restore();
+  prevTip = null; mode = "idle";
   setStatus("idle", "画布已清空 Cleared");
-  showToast("画布已清空");
+  showToast("画布已清空，可撤销");
 }
 startBtn.addEventListener("click", () => { running ? stop() : start(); });
 $("clearBtn").addEventListener("click", clearCanvas);
 $("undoBtn").addEventListener("click", undo);
+$("redoBtn").addEventListener("click", redo);
 
-/* ===== 导出 PNG ===== */
-function exportPNG(){
+/* ===== 合成与导出 / 草稿 ===== */
+function composeCanvas() {
+  const out = document.createElement("canvas");
+  out.width = drawW; out.height = drawH;
+  const ctx = out.getContext("2d");
+  if (bgColor !== "transparent") { ctx.fillStyle = bgColor; ctx.fillRect(0, 0, drawW, drawH); }
+  ctx.drawImage(drawCanvas, 0, 0);
+  return out;
+}
+function exportPNG() {
   const a = document.createElement("a");
-  a.download = "hand-drawing-" + new Date().toISOString().slice(0,19).replace(/[:T]/g,"-") + ".png";
-  a.href = drawCanvas.toDataURL("image/png");
+  a.download = "hand-drawing-" + new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-") + ".png";
+  a.href = composeCanvas().toDataURL("image/png");
   a.click();
   showToast("已导出画布图片 Exported");
 }
 
+const DRAFT_KEY = "hand-drawing:draft";
+function saveDraft() {
+  try {
+    localStorage.setItem(DRAFT_KEY, JSON.stringify({
+      w: drawW, h: drawH, bg: bgColor, ts: Date.now(),
+      sym: symmetry, preset: preset, grid: showGrid, thirds: showThirds,
+      data: drawCanvas.toDataURL("image/png")
+    }));
+    showToast("草稿已保存到本机浏览器");
+  } catch (err) {
+    showToast("保存失败：画布过大或浏览器存储已满");
+  }
+}
+function loadDraft() {
+  let raw = null;
+  try { raw = localStorage.getItem(DRAFT_KEY); } catch (e) { return false; }
+  if (!raw) return false;
+  let d;
+  try { d = JSON.parse(raw); } catch (e) { return false; }
+  if (!d || !d.data || !d.w || !d.h) return false;
+  drawW = d.w; drawH = d.h;
+  drawCanvas.width = d.w; drawCanvas.height = d.h;
+  gridCanvas.width = d.w; gridCanvas.height = d.h;
+  drawCanvas.style.aspectRatio = d.w + "/" + d.h;
+  bgColor = d.bg || "#FFFFFF";
+  symmetry = ["off", "v", "h", "both"].indexOf(d.sym) >= 0 ? d.sym : "off";
+  preset = PRESETS[d.preset] ? d.preset : "pen";
+  showGrid = d.grid !== false;
+  showThirds = !!d.thirds;
+  const img = new Image();
+  img.onload = () => {
+    dctx.save();
+    dctx.setTransform(1, 0, 0, 1, 0, 0);
+    dctx.clearRect(0, 0, drawW, drawH);
+    dctx.drawImage(img, 0, 0);
+    dctx.restore();
+    undoStack = []; redoStack = []; prevTip = null;
+    applyCanvasBackground(); drawGuides(); syncUiState();
+    showToast("已恢复上次草稿（保存于 " + new Date(d.ts).toLocaleString("zh-CN") + "）");
+  };
+  img.src = d.data;
+  return true;
+}
+
 /* ===== 工具切换 ===== */
+const TOOL_NAME = { brush: "画笔 Brush", eraser: "橡皮 Eraser", line: "直线 Line", rect: "矩形 Rectangle", ellipse: "圆形 Ellipse", text: "文字 Text" };
+const TOOL_CYCLE = ["brush", "eraser", "line", "rect", "ellipse"];
+
+function setTool(name, opts) {
+  const quiet = opts && opts.quiet;
+  tool = name;
+  dragging = false; snapCanvas = null; prevTip = null;
+  document.querySelectorAll(".tools button").forEach(x => x.classList.toggle("on", x.dataset.tool === name));
+  if (!quiet) showToast("工具：" + (TOOL_NAME[name] || name));
+}
+function cycleTool() {
+  const i = TOOL_CYCLE.indexOf(tool);
+  setTool(TOOL_CYCLE[(i + 1) % TOOL_CYCLE.length] || "brush");
+}
+
 document.querySelector(".tools").addEventListener("click", e => {
   const b = e.target.closest("button"); if (!b) return;
-  document.querySelectorAll(".tools button").forEach(x => x.classList.remove("on"));
-  b.classList.add("on"); tool = b.dataset.tool;
-  dragging = false; snapCanvas = null; prevTip = null;
-  const names = { brush: "画笔 Brush", eraser: "橡皮擦 Eraser", line: "直线 Line", rect: "矩形 Rectangle", ellipse: "圆形 Ellipse", text: "文字 Text" };
-  showToast("工具：" + (names[tool] || tool));
+  setTool(b.dataset.tool);
 });
 
-/* ===== 设置面板 ===== */
+/* ===== 笔刷预设 ===== */
+$("presetSeg").addEventListener("click", e => {
+  const b = e.target.closest("button"); if (!b) return;
+  document.querySelectorAll("#presetSeg button").forEach(x => x.classList.remove("on"));
+  b.classList.add("on");
+  preset = b.dataset.preset;
+  $("presetName").textContent = (PRESETS[preset] || PRESETS.pen).name;
+  showToast("笔刷：" + (PRESETS[preset] || PRESETS.pen).name);
+});
+
+/* ===== 颜色 / 粗细 / 灵敏度 / 尺寸 / 透明度 / 填充 ===== */
 $("swatches").addEventListener("click", e => {
   const sw = e.target.closest(".swatch"); if (!sw) return;
   document.querySelectorAll(".swatch").forEach(s => s.classList.remove("on"));
@@ -336,15 +626,15 @@ $("swatches").addEventListener("click", e => {
 $("strokeRange").addEventListener("input", e => { strokeW = +e.target.value; $("strokeVal").textContent = strokeW + " px"; });
 $("sensRange").addEventListener("input", e => {
   const v = +e.target.value; smoothK = 0.45 + v * 0.11;
-  $("sensVal").textContent = ["低","较低","中","较高","高"][v-1];
+  $("sensVal").textContent = ["低", "较低", "中", "较高", "高"][v - 1];
 });
 $("sizeSeg").addEventListener("click", e => {
   const b = e.target.closest("button"); if (!b || b.classList.contains("on")) return;
   document.querySelectorAll("#sizeSeg button").forEach(x => x.classList.remove("on"));
   b.classList.add("on");
-  const [w,h] = b.dataset.size.split(",").map(Number);
-  initDrawCanvas(w, h); prevTip = null;
-  showToast("画布尺寸已切换为 " + (w + "×" + h));
+  const wh = b.dataset.size.split(",").map(Number);
+  initDrawCanvas(wh[0], wh[1]);
+  showToast("画布尺寸已切换为 " + wh[0] + "×" + wh[1]);
 });
 $("opacityRange").addEventListener("input", e => { opacity = +e.target.value / 100; $("opacityVal").textContent = e.target.value + "%"; });
 $("fillSeg").addEventListener("click", e => {
@@ -352,6 +642,101 @@ $("fillSeg").addEventListener("click", e => {
   document.querySelectorAll("#fillSeg button").forEach(x => x.classList.remove("on"));
   b.classList.add("on"); fillShapes = b.dataset.fill === "1";
 });
+
+/* ===== 镜像 / 参考线 / 底色 ===== */
+$("symSeg").addEventListener("click", e => {
+  const b = e.target.closest("button"); if (!b) return;
+  document.querySelectorAll("#symSeg button").forEach(x => x.classList.remove("on"));
+  b.classList.add("on");
+  symmetry = b.dataset.sym;
+  const names = { off: "关闭", v: "左右", h: "上下", both: "双向" };
+  $("symName").textContent = names[symmetry];
+  prevTip = null;
+  showToast("镜像：" + names[symmetry]);
+});
+function toggleChip(btn, on) {
+  (btn || document.getElementById("gridToggle")).classList.toggle("on", on);
+  if (btn) btn.setAttribute("aria-pressed", String(on));
+}
+$("gridToggle").addEventListener("click", () => {
+  showGrid = !showGrid;
+  toggleChip($("gridToggle"), showGrid);
+  drawGuides(); showToast(showGrid ? "网格已开启" : "网格已关闭");
+});
+$("thirdsToggle").addEventListener("click", () => {
+  showThirds = !showThirds;
+  toggleChip($("thirdsToggle"), showThirds);
+  drawGuides(); showToast(showThirds ? "三分线已开启" : "三分线已关闭");
+});
+$("bgSeg").addEventListener("click", e => {
+  const b = e.target.closest("button"); if (!b) return;
+  document.querySelectorAll("#bgSeg button").forEach(x => x.classList.remove("on"));
+  b.classList.add("on");
+  bgColor = b.dataset.bg;
+  applyCanvasBackground(); drawGuides();
+  showToast(bgColor === "transparent" ? "底色：透明" : (bgColor === "#111113" ? "底色：黑 · 建议换浅色笔" : "底色：白"));
+});
+
+/* ===== 浮动工具条 ===== */
+$("floatBar").addEventListener("click", e => {
+  const b = e.target.closest("button"); if (!b) return;
+  const act = b.dataset.act;
+  if (act === "undo") undo();
+  else if (act === "redo") redo();
+  else if (act === "clear") clearCanvas();
+  else if (act === "export") exportPNG();
+  else if (act === "save") saveDraft();
+  else if (act === "fullscreen") toggleFullscreen();
+});
+function toggleFullscreen() {
+  if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); return; }
+  if (drawWrap.requestFullscreen) drawWrap.requestFullscreen().catch(() => showToast("当前浏览器不支持全屏"));
+  else showToast("当前浏览器不支持全屏");
+}
+
+/* ===== 快捷键 ===== */
+function togglePause() {
+  paused = !paused;
+  pauseHint.textContent = paused ? "再伸两指恢复绘制" : "双指可暂停 / 恢复";
+  setStatus(paused ? "danger" : "idle", paused ? "已暂停 Paused" : "继续绘制 Resume");
+  showToast(paused ? "已暂停手势绘制" : "已恢复手势绘制");
+}
+window.addEventListener("keydown", e => {
+  const t = e.target;
+  if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+  const k = e.key.toLowerCase();
+  if (e.ctrlKey || e.metaKey) {
+    if (k === "z") { e.preventDefault(); e.shiftKey ? redo() : undo(); }
+    else if (k === "y") { e.preventDefault(); redo(); }
+    else if (k === "s") { e.preventDefault(); saveDraft(); }
+    return;
+  }
+  if (e.altKey) return;
+  if (k === "b") setTool("brush");
+  else if (k === "e") setTool("eraser");
+  else if (k === "l") setTool("line");
+  else if (k === "r") setTool("rect");
+  else if (k === "o") setTool("ellipse");
+  else if (k === "t") setTool("text");
+  else if (k === "g") { showGrid = !showGrid; toggleChip($("gridToggle"), showGrid); drawGuides(); showToast(showGrid ? "网格已开启" : "网格已关闭"); }
+  else if (k === "f") toggleFullscreen();
+  else if (k === " ") { e.preventDefault(); togglePause(); }
+});
+
+/* ===== UI 与状态回填（草稿恢复后同步控件） ===== */
+function syncUiState() {
+  document.querySelectorAll("#bgSeg button").forEach(x => x.classList.toggle("on", x.dataset.bg === bgColor));
+  document.querySelectorAll("#presetSeg button").forEach(x => x.classList.toggle("on", x.dataset.preset === preset));
+  document.querySelectorAll("#symSeg button").forEach(x => x.classList.toggle("on", x.dataset.sym === symmetry));
+  document.querySelectorAll("#sizeSeg button").forEach(x => {
+    const wh = x.dataset.size.split(",").map(Number);
+    x.classList.toggle("on", wh[0] === drawW && wh[1] === drawH);
+  });
+  $("presetName").textContent = (PRESETS[preset] || PRESETS.pen).name;
+  $("symName").textContent = { off: "关闭", v: "左右", h: "上下", both: "双向" }[symmetry];
+  toggleChip($("gridToggle"), showGrid);
+  toggleChip($("thirdsToggle"), showThirds);
+}
 
 /* ===== 顶部导航 ===== */
 document.querySelectorAll("nav .tabs button").forEach(btn => {
@@ -363,5 +748,8 @@ document.querySelectorAll("nav .tabs button").forEach(btn => {
   });
 });
 
-/* ===== 打开页面自动启动摄像头交互 ===== */
-window.addEventListener("load", () => { setTimeout(start, 400); });
+/* ===== 打开页面：恢复草稿 + 自动启动摄像头 ===== */
+window.addEventListener("load", () => {
+  loadDraft();
+  setTimeout(start, 400);
+});
