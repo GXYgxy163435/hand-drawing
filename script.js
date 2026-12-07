@@ -36,8 +36,7 @@ const dctx = drawCanvas.getContext("2d");
 const gctx = gridCanvas.getContext("2d");
 let drawW = 900, drawH = 600;
 
-function initDrawCanvas(w, h, opts) {
-  const withDemo = !opts || opts.demo !== false;
+function initDrawCanvas(w, h) {
   drawW = w; drawH = h;
   drawCanvas.width = w; drawCanvas.height = h;
   gridCanvas.width = w; gridCanvas.height = h;
@@ -46,7 +45,6 @@ function initDrawCanvas(w, h, opts) {
   dctx.clearRect(0, 0, w, h);
   undoStack = []; redoStack = [];
   prevTip = null;
-  if (withDemo && bgColor === "#FFFFFF") drawDemo();
   applyCanvasBackground();
   drawGuides();
 }
@@ -130,22 +128,6 @@ function redo() {
   if (undoStack.length > MAX_UNDO) undoStack.shift();
   restoreFrom(redoStack.pop());
   showToast("已重做 Redo");
-}
-
-/* ===== 示例绘制效果（仅白底首次可见） ===== */
-function demoPath(pts, color, width) {
-  dctx.strokeStyle = color; dctx.lineWidth = width;
-  dctx.beginPath();
-  dctx.moveTo(pts[0].x * drawW, pts[0].y * drawH);
-  for (let i = 1; i < pts.length; i++) {
-    const a = pts[i - 1], b = pts[i];
-    dctx.quadraticCurveTo(((a.x + b.x) / 2) * drawW, ((a.y + b.y) / 2) * drawH, b.x * drawW, b.y * drawH);
-  }
-  dctx.stroke();
-}
-function drawDemo() {
-  demoPath([{ x: .10, y: .64 }, { x: .22, y: .46 }, { x: .36, y: .58 }, { x: .48, y: .38 }, { x: .60, y: .50 }, { x: .72, y: .32 }, { x: .84, y: .42 }], "#A077E9", 3);
-  demoPath([{ x: .24, y: .80 }, { x: .38, y: .68 }, { x: .50, y: .76 }, { x: .62, y: .62 }, { x: .76, y: .70 }], "#1C1C1E", 2.5);
 }
 
 /* ===== 手势判定（MediaPipe 21 关键点） ===== */
